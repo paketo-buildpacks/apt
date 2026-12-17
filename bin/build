@@ -36,6 +36,14 @@ if compgen -G "${env_dir}/*" > /dev/null; then
   done
 fi
 
+# Collect the optional dependency-mirror configuration (bare
+# BP_DEPENDENCY_MIRROR default plus per-host BP_DEPENDENCY_MIRROR_<ENCODED_HOST>
+# overrides; see bin/buildlib.sh).
+# Values are validated here so misconfiguration fails fast instead of
+# surfacing confusingly during apt-get update.
+DEP_MIRROR_TABLE="$(mktemp)"
+collect_dependency_mirrors "$DEP_MIRROR_TABLE" || error "Invalid dependency mirror configuration"
+
 # Build the effective Aptfile by merging a physical Aptfile (if present) with
 # the BP_APT_PACKAGES / BP_APT_REPOS env vars. Packages and repos are
 # combined, sorted, and de-duplicated so Aptfile and the env vars can be
@@ -70,11 +78,17 @@ case "$APT_VERSION" in
   *)         APT_FORCE_YES="--allow-downgrades --allow-remove-essential --allow-change-held-packages";;
 esac
 
-if [ -f "$apt_cache_layer/Aptfile" ] && cmp -s Aptfile "$apt_cache_layer/Aptfile" && [[ $CACHED_STACK == "$CNB_STACK_ID" ]] ; then
-  topic "Aptfile and stack look the same, reusing cache"
+# The mirror configuration participates in the cache key as well: sources are
+# rewritten according to it, so changing it must flush the cache. Only a hash
+# of the configuration is persisted, never the raw values/credentials.
+printf '%s\n' "${DEP_MIRROR_FINGERPRINT}" > "$apt_cache_layer/MIRROR.new"
+
+if [ -f "$apt_cache_layer/Aptfile" ] && cmp -s Aptfile "$apt_cache_layer/Aptfile" && [[ $CACHED_STACK == "$CNB_STACK_ID" ]] \
+   && cmp -s "$apt_cache_layer/MIRROR" "$apt_cache_layer/MIRROR.new"; then
+  topic "Aptfile, stack, and mirror settings look the same, reusing cache"
 else
-  # Aptfile changed or does not exist or STACK changed
-  topic "Detected Aptfile changes, flushing cache"
+  # Aptfile changed or does not exist or STACK or mirror config changed
+  topic "Detected Aptfile, stack, or mirror changes, flushing cache"
   # Clear extracted packages so removed entries don't persist
   rm -rf "$apt_layer"/*
   rm -rf "$APT_CACHE_DIR" "$APT_STATE_DIR" "$APT_SOURCELIST_DIR" "$APT_KEYS_DIR"
@@ -289,6 +303,24 @@ else
     cat Aptfile | grep -s -e "^:repo:deb " | sed 's/^:repo://g' >>"$APT_SOURCES"
   fi
 
+  # Optionally rewrite repository URIs according to the configured dependency
+  # mirrors. This affects the sources used by this build only; the final
+  # image's files are not modified.
+  if [ -n "${DEP_MIRROR_FINGERPRINT}" ]; then
+    topic "Rewriting apt sources for configured dependency mirrors:"
+    dep_mirror_describe "$DEP_MIRROR_TABLE" | while IFS= read -r mirror_line; do
+      echo " ${mirror_line}" | indent
+    done
+
+    mirror_files=("$APT_SOURCES")
+    for source_file in "$APT_SOURCEPARTS"/*; do
+      if [ -f "$source_file" ]; then
+        mirror_files+=("$source_file")
+      fi
+    done
+    apply_dependency_mirrors "$DEP_MIRROR_TABLE" "${mirror_files[@]}"
+  fi
+
   topic "Updating apt caches"
   # Ignore stderr from apt-get update containing: rm: cannot remove '/var/cache/apt/archives/partial/*.deb': Permission denied
   apt-get $APT_OPTIONS update 2> >(grep -v "rm: cannot remove") | indent
@@ -351,6 +383,10 @@ else
   find "$apt_layer" -type f -ipath '*/pkgconfig/*.pc' -print0 | xargs -0 --no-run-if-empty -n 1 sed -i -e 's!^prefix=\(.*\)$!prefix='"$apt_layer"'\1!g'
 fi
 
+# Persist the mirror fingerprint used by this build for future cache checks.
+mv -f "$apt_cache_layer/MIRROR.new" "$apt_cache_layer/MIRROR"
+
+rm -f "$DEP_MIRROR_TABLE"
 rm -f "$run_pkg_list"
 
 # write layer toml files
